@@ -1,0 +1,55 @@
+#pragma once
+
+class AmbientOcclusionEffect : public EffectRecord
+{
+public:
+	AmbientOcclusionEffect() : EffectRecord("AmbientOcclusion") {};
+
+	bool bNVAOLoaded = false;
+	bool packedAOFailed = false;
+	bool deferCombine = false;
+	bool deferredReady = false;
+	bool combineOnly = false;
+	IDirect3DTexture9* aoTexture[2] = {};
+	IDirect3DSurface9* aoSurface[2] = {};
+	IDirect3DTexture9* aoTextureLow[2] = {};
+	IDirect3DSurface9* aoSurfaceLow[2] = {};
+	bool lastLowRes = false;
+	CachedHandle techDedicated, paramLayout;
+	IDirect3DTexture9* skyTexture = nullptr;
+	IDirect3DSurface9* skySurface = nullptr;
+	IDirect3DTexture9* skyTextureLow = nullptr;
+	IDirect3DSurface9* skySurfaceLow = nullptr;
+	bool skyReady = false;
+	CachedHandle techSky;
+	CachedHandle paramSkySmooth;
+	static bool SkyV2Active();
+	IDirect3DTexture9* SkyTexture() const { return skyReady ? (lastLowRes ? skyTextureLow : skyTexture) : nullptr; }
+	bool	SkyReflections = false;
+	float	SkyMinReflection = 0.1f;
+	IDirect3DTexture9* SkyReflectionTexture() const { return SkyReflections ? SkyTexture() : nullptr; }
+	void RenderSkyVisibility(IDirect3DDevice9* Device, IDirect3DTexture9* smoothedNormals = nullptr);
+	void UpdateSkyConstants();
+	static bool SkyHostedByAmbientLight();
+	static D3DXVECTOR2 SkyTakeComposite();
+
+	bool	UseLowRes() const;
+	IDirect3DSurface9* NextResultSurface() const { return UseLowRes() ? aoSurfaceLow[0] : aoSurface[0]; }
+	IDirect3DTexture9* ResultTexture() const { return lastLowRes ? aoTextureLow[0] : aoTexture[0]; }
+
+	struct AmbientOcclusionStruct {
+		bool			Enabled;
+		D3DXVECTOR4		AOData;
+		D3DXVECTOR4		Data;
+	};
+	AmbientOcclusionStruct	Constants;
+
+	void	UpdateConstants();
+	void	RegisterConstants();
+	void	RegisterTextures();
+	void	UpdateSettings();
+	bool	ShouldRender();
+	void Render(IDirect3DDevice9* Device, IDirect3DSurface9* RenderTarget,
+		IDirect3DSurface9* RenderedSurface, UINT techniqueIndex, bool ClearRenderTarget,
+		IDirect3DSurface9* SourceBuffer) override;
+};

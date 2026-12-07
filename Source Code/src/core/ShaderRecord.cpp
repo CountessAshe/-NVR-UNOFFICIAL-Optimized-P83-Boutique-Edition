@@ -1,0 +1,874 @@
+#include "ShaderRecord.h"
+#include "ShaderWarmUp.h"
+#include "PointShadowForward.h"
+#include "ShaderPrecompile.h"
+#include <unordered_set>
+#include "GpuProfiler.h"
+#include "LinearPreDecode.h"
+#include "ReflMaterial.h"
+#include "LandLight.h"
+ShaderProgram::ShaderProgram() {
+
+	FloatShaderValues = NULL;
+	TextureShaderValues = NULL;
+	FloatShaderValuesCount = 0;
+	TextureShaderValuesCount = 0;
+
+}
+
+ShaderProgram::~ShaderProgram() {
+
+	delete[] FloatShaderValues;
+	delete[] TextureShaderValues;
+}
+
+
+ShaderRecord::ShaderRecord() {
+
+	HasRenderedBuffer = false;
+	HasDepthBuffer = false;
+	ClearSamplers = true;
+
+}
+ShaderRecord::~ShaderRecord() {}
+
+/*
+ * Unbinds a named sampler's cached texture so it is re-resolved on the next SetCT.
+ *
+ * TextureRecord caches a raw IDirect3DTexture9* and SetCT only calls BindTexture when that
+ * pointer is null, so a texture that gets Release()d and recreated leaves every consumer
+ * holding a dangling pointer. Each ShaderTextureValue owns its own TextureRecord (see
+ * ShaderTextureValue::GetTextureRecord), so there is no shared record to invalidate -- every
+ * consumer has to be cleared individually.
+ */
+void ShaderProgram::ClearSampler(const char* TextureName, size_t Length) {
+	ShaderTextureValue* Sampler;
+	for (UInt32 c = 0; c < TextureShaderValuesCount; c++) {
+		Sampler = &TextureShaderValues[c];
+		// GetTextureRecord bails without assigning Texture when the sampler type is
+		// unrecognised, so this can legitimately be null.
+		if (!Sampler->Texture) continue;
+		if (!memcmp(Sampler->Name, TextureName, Length) && Sampler->Texture->Texture) {
+			Sampler->Texture->Texture = nullptr;
+		}
+	}
+}
+
+void ShaderProgram::ReportError(HRESULT result) {
+	if (result == E_ABORT) Logger::Log("Operation aborted");
+	if (result == E_ACCESSDENIED) Logger::Log("Access Denied");
+	if (result == E_FAIL) Logger::Log("Operation Failed");
+	if (result == E_HANDLE) Logger::Log("Handle invalid");
+	if (result == E_INVALIDARG) Logger::Log("Argument invalid");
+	if (result == E_NOINTERFACE) Logger::Log("Interface invalid");
+	if (result == E_NOTIMPL) Logger::Log("Not implemented");
+	if (result == E_OUTOFMEMORY) Logger::Log("Out of memory");
+	if (result == E_POINTER) Logger::Log("Invalid pointer");
+	if (result == E_UNEXPECTED) Logger::Log("Unexpected fail");
+}
+
+/*
+* Check for file existence.
+*/
+bool ShaderProgram::FileExists(const char* path) {
+	WIN32_FILE_ATTRIBUTE_DATA attributes = { 0 };
+	return GetFileAttributesExA(path, GetFileExInfoStandard, &attributes);
+}
+
+/*
+* Check if cached preprocessed source exists and matches the current result.
+*/
+bool ShaderProgram::CheckPreprocessResult(const char* CachedPreprocessPath, ID3DXBuffer* ShaderSource) {
+	std::ifstream File(CachedPreprocessPath, std::ios::in | std::ios::binary);
+	if (!File.is_open()) return false;
+	const std::string Cached((std::istreambuf_iterator<char>(File)), std::istreambuf_iterator<char>());
+	return !Cached.empty() && Cached == PortableSource(ShaderSource);
+}
+
+std::string ShaderProgram::PortableSource(ID3DXBuffer* Source) {
+	std::string Text((const char*)Source->GetBufferPointer(), Source->GetBufferSize());
+	size_t At = 0;
+	while ((At = Text.find("#line ", At)) != std::string::npos) {
+		const size_t LineEnd = Text.find('\n', At);
+		const size_t Open = Text.find('"', At);
+		const size_t Close = Open == std::string::npos ? std::string::npos : Text.find('"', Open + 1);
+		if (Open != std::string::npos && Close != std::string::npos && (LineEnd == std::string::npos || Close < LineEnd)) {
+			std::string Path = Text.substr(Open + 1, Close - Open - 1);
+			for (char& c : Path) c = (char)tolower((unsigned char)c);
+			const size_t Data = Path.rfind("\\\\data\\\\");
+			if (Data != std::string::npos) Text.erase(Open + 1, Data + 2);
+		}
+		At += 6;
+	}
+	return Text;
+}
+
+void ShaderRecord::BuildDefines(ShaderTemplate& Template, const D3DXMACRO* Overrides) {
+	// Append a define to the template, keeping the array null-terminated.
+	auto AppendDefine = [&Template](const char* Name, const char* Definition) {
+		int i = 0;
+		while (i < 46 && Template.Defines[i].Name != NULL) {
+			if (!strcmp(Template.Defines[i].Name, Name)) return;
+			i++;
+		}
+		if (i >= 46) {
+			static bool warned = false;
+			if (!warned) { warned = true; Logger::Log("[ERROR] ShaderRecord: more than 46 shader defines, '%s' and any after it are dropped", Name); }
+			return;
+		}
+		Template.Defines[i] = { Name, Definition };
+		Template.Defines[i + 1] = { NULL, NULL };
+	};
+
+	if (Overrides)
+		for (const D3DXMACRO* o = Overrides; o->Name; o++) AppendDefine(o->Name, o->Definition);
+
+	if (TheRenderManager->IsReversedDepth())
+		AppendDefine("REVERSED_DEPTH", "");
+
+	// Forward sun shadows. Read straight from the setting manager rather than from the
+	// ShadowsExteriors effect, because shaders can be loaded before that effect is built.
+	//
+	// This governs whether the forward path is compiled in at all, so that builds which do not
+	// want it pay nothing for it. Whether it RUNS is a separate, runtime decision made by
+	// TESR_ShadowForwardData -- see ShadowsExteriorEffect::UpdateSettings. Changing the setting
+	// alters the preprocessed source, so CheckPreprocessResult recompiles on next load.
+	AppendDefine("FORWARD_SHADOWS",
+		TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.Main", "ForwardShadows") ? "1" : "0");
+
+	AppendDefine("CONTACT_HARDENING", TheSettingManager->GetSettingI("Shaders.ContactHardening.Status", "Enabled") ? "1" : "0");
+	AppendDefine("SHADOW_SLACK_CAP_ALL", TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.Main", "CasterReachEverywhere") ? "1" : "0");
+	AppendDefine("POINT_SHADOW_SMOOTH", TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "SmoothEdges") ? "1" : "0");
+	if (TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "EvenTaps"))
+		AppendDefine("POINT_SHADOW_EVEN", "1");
+	const bool texelFilter = TheSettingManager->GetSettingI("Shaders.ShadowsInteriors.Forward", "TexelFilter") != 0;
+	if (texelFilter)
+		AppendDefine("POINT_SHADOW_TEXEL", "1");
+	else if (TheSettingManager->GetSettingF("Shaders.ShadowsInteriors.Forward", "MagnifiedSoftness") > 0.0f)
+		AppendDefine("POINT_SHADOW_MAG", "1");
+
+	AppendDefine("LIVE_CUBE", TheSettingManager->GetSettingF("Shaders.PBR.Metal", "CubeReflections") > 0.0f ||
+		TheSettingManager->GetSettingF("Shaders.PBR.EnvMaps", "CubeReflections") > 0.0f ? "1" : "0");
+
+	AppendDefine("MATERIAL_RULES_ON", TheSettingManager->GetSettingI("Shaders.PBR.MaterialRules", "Enabled") ? "1" : "0");
+
+	AppendDefine("RMAOS_ON", TheSettingManager->GetSettingI("Shaders.PBR.Rmaos", "Enabled") ? "1" : "0");
+	if (ReflMaterial::CompiledIn())
+		AppendDefine("REFL_MATERIAL_ON", "1");
+
+	AppendDefine("HUD_RAIN_ON", TheSettingManager->GetSettingF("Shaders.WetWorld.Main", "HudDrops") > 0.0f ? "1" : "0");
+
+	AppendDefine("LINEAR_LIGHTING_ON", TheSettingManager->GetSettingI("Shaders.PBR.Linear", "Enabled") ? "1" : "0");
+
+	AppendDefine("PHYSICAL_SKY_ON", TheSettingManager->GetSettingI("Shaders.Sky.Physical", "Enabled") ? "1" : "0");
+
+	AppendDefine("SPECULAR_LAMPS6", TheSettingManager->GetSettingI("Main.Main.Misc", "MoreLampsPerObject") ? "1" : "0");
+	AppendDefine("LAMP_REACH_SKIP", TheSettingManager->GetSettingI("Shaders.PBR.Main", "LampReachSkip") ? "1" : "0");
+	AppendDefine("UNLIT_SHADOW_SKIP", TheSettingManager->GetSettingI("Shaders.PBR.Main", "UnlitShadowSkip") ? "1" : "0");
+	{
+		const int smith = TheSettingManager->GetSettingI("Shaders.PBR.Main", "SmithCorrelated");
+		AppendDefine("SMITH_CORRELATED_ON", smith == 1 ? "1" : "0");
+	}
+	AppendDefine("SPEC_FADE_ON", TheSettingManager->GetSettingI("Shaders.PBR.Main", "SpecularFade") ? "1" : "0");
+	AppendDefine("FOLD_HIGHLIGHTS_ON", TheSettingManager->GetSettingI("Shaders.PBR.Main", "FoldHighlights") ? "1" : "0");
+	AppendDefine("LAMP_VECTOR_ATT_ON", TheSettingManager->GetSettingI("Shaders.PBR.Main", "LampDistanceFix") ? "1" : "0");
+	AppendDefine("LAMP_SUMS_ON", TheSettingManager->GetSettingI("Shaders.PBR.Main", "LampSums") ? "1" : "0");
+	AppendDefine("HIGHLIGHT_SUMS_ON", TheSettingManager->GetSettingI("Shaders.PBR.Main", "HighlightSums") ? "1" : "0");
+	AppendDefine("LIN_PREDECODE_ON", TheSettingManager->GetSettingI("Shaders.PBR.Linear", "PreDecode") ? "1" : "0");
+	if (PBRShaders::LampFalloffCompiledIn())
+		AppendDefine("LAMP_FALLOFF_ON", PBRShaders::LampFalloffShapeIn() ? "2" : "1");
+
+	AppendDefine("TERRAIN_BLEND", TheSettingManager->GetSettingI("Shaders.Terrain.Blending", "Enabled") ? "1" : "0");
+	{
+		AppendDefine("TERRAIN_VARIATION", TheSettingManager->GetSettingI("Shaders.Terrain.Variation", "Enabled") ? "1" : "0");
+		static char layerDefine[2] = { '3', 0 };
+		layerDefine[0] = (char)('0' + std::clamp(TheSettingManager->GetSettingI("Shaders.Terrain.Variation", "Layers"), 1, 7));
+		AppendDefine("TERRAIN_VARIATION_LAYERS", layerDefine);
+	}
+
+	AppendDefine("HAND_BLOOD", TheSettingManager->GetSettingI("Shaders.HandBlood.Status", "Enabled") ? "1" : "0");
+	AppendDefine("CLOTH_WIND_ON", TheSettingManager->GetSettingI("Shaders.Cloth.Main", "Enabled") ? "1" : "0");
+	AppendDefine("PLANT_WIND_ON", TheSettingManager->GetSettingI("Shaders.Plants.Wind", "Enabled") ? "1" : "0");
+
+	AppendDefine("SUN_CROSSFADE", TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.SunSmoothing", "CrossFade") &&
+		TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.Main", "ForwardShadows") ? "1" : "0");
+
+	// Which skylighting model is compiled in. 0 = spherical harmonic irradiance, 1 = the older
+	// single directional sample. Compile time rather than a runtime branch: ps_3_0 flattens
+	// branches like this, so a runtime switch would make every lit pixel pay for BOTH paths.
+	// Changing the setting alters the preprocessed source, so the cache recompiles on next load.
+	AppendDefine("SKYLIGHTING_MODE",
+		TheSettingManager->GetSettingI("Shaders.PBR.Main", "SkylightingMode") ? "1" : "0");
+
+	// Shadow atlas encoding: 0 = VSM, 1 = EVSM2, 2 = EVSM4. Compile time for the same reason as
+	// above -- Shadow.hlsl's GetSunShadow and ShadowMap.pso both branch on it with #if, not a
+	// runtime read, since ps_3_0 would otherwise flatten all three variants into every shadowed
+	// pixel. Read straight from the setting manager rather than from the ShadowsExteriors
+	// effect, same reasoning as FORWARD_SHADOWS above.
+	//
+	// Must mirror ShadowsExteriorEffect::UpdateSettingsFromQuality's Quality -> Mode mapping:
+	// Quality 0/1 -> VSM, 2 -> EVSM2, 3 -> EVSM4. Quality 4 (Custom) reads Mode directly, same
+	// as UpdateSettingsFromQuality does for that case. Previously this was never defined, so it
+	// silently fell back to Shadow.hlsl's own "#ifndef SHADOW_FIXED_MODE -> 2" default: every
+	// shader was compiled assuming EVSM4 regardless of Quality, so GetSunShadow's
+	// "TESR_ShadowFormatData.x != SHADOW_FIXED_MODE" check only ever matched at Quality 3/Full,
+	// and forward shadows silently no-op'd (return unshadowed) at every other quality level.
+	{
+		int quality = TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.Main", "Quality");
+		int shadowMode;
+		switch (quality) {
+		case 0:
+		case 1:
+			shadowMode = 0; // VSM
+			break;
+		case 2:
+			shadowMode = 1; // EVSM2
+			break;
+		case 3:
+			shadowMode = 2; // EVSM4
+			break;
+		default: // 4 (Custom), or an out-of-range value -- fall back to the raw setting.
+			shadowMode = TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.ShadowMaps", "Mode");
+			if (shadowMode < 0) shadowMode = 0;
+			if (shadowMode > 3) shadowMode = 3;
+			break;
+		}
+		AppendDefine("SHADOW_FIXED_MODE", shadowMode == 0 ? "0" : shadowMode == 1 ? "1" : shadowMode == 2 ? "2" : "3");
+	}
+	if (TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.Main", "CharacterObjectReach"))
+		AppendDefine("SHADOW_CHARACTER_OBJECTS", "1");
+	if (TheSettingManager->GetSettingI("Shaders.ShadowsExteriors.ShadowMaps", "CharacterShadowMap"))
+		AppendDefine("CHARACTER_SHADOW_MAP", "1");
+	AppendDefine("OBJECT_SMOOTH_NORMALS", TheSettingManager->GetSettingI("Shaders.PBR.Main", "SmoothObjectNormals") ? "1" : "0");
+
+}
+
+/*
+Loads the shader by name from a given subfolder (optionally). Shader will be compiled if needed.
+@returns the ShaderRecord for this shader.
+*/
+ShaderRecord* ShaderRecord::LoadShader(const char* Name, const char* SubPath, ShaderTemplate Template, const char* CacheSubPath,
+	const D3DXMACRO* Overrides) {
+	auto timer = TimeLogger();
+	ShaderPrecompile::StartOnce();
+
+	ShaderRecord* ShaderProg = NULL;
+	ID3DXBuffer* ShaderSource = NULL;
+	ID3DXBuffer* Shader = NULL;
+	ID3DXBuffer* Errors = NULL;
+	ID3DXConstantTable* ConstantTable = NULL;
+	void* Function = NULL;
+	char ShaderProfile[7];
+	
+	char BaseDirectory[MAX_PATH];
+	char CacheDirectory[MAX_PATH];
+	char ShaderSourcePath[MAX_PATH];
+	char ShaderPreprocessedPath[MAX_PATH];
+	char ShaderCompiledPath[MAX_PATH];
+	
+	// Build filenames.
+	strcpy(BaseDirectory, ShadersPath);
+	strcpy(CacheDirectory, BaseDirectory);
+	strcat(CacheDirectory, "Cache\\");
+	if (SubPath) strcat(BaseDirectory, SubPath);
+	if (CacheSubPath) {
+		strcat(CacheDirectory, CacheSubPath);
+		CreateDirectoryA(CacheDirectory, NULL);
+	}
+	else if (SubPath) strcat(CacheDirectory, SubPath);
+
+	strcpy(ShaderSourcePath, BaseDirectory);
+	if (Template.Name != NULL) {
+		strcat(ShaderSourcePath, Template.Name);
+	}
+	else {
+		strcat(ShaderSourcePath, Name);
+	}
+	strcat(ShaderSourcePath, ".hlsl");
+
+	if (!FileExists(ShaderSourcePath)) {
+		return ShaderProg;
+	}
+
+	strcpy(ShaderPreprocessedPath, CacheDirectory);
+	strcat(ShaderPreprocessedPath, Name);
+	strcat(ShaderPreprocessedPath, ".hlsl");
+
+	strcpy(ShaderCompiledPath, CacheDirectory);
+	strcat(ShaderCompiledPath, Name);
+
+	D3DXMACRO* Macros = &(Template.Defines[0]);
+
+	BuildDefines(Template, Overrides);
+
+	const bool precompiled = ShaderPrecompile::Take(ShaderCompiledPath, &ShaderSource, &Shader);
+	HRESULT prepass = precompiled ? D3D_OK : D3DXPreprocessShaderFromFileA(ShaderSourcePath, Macros, NULL, &ShaderSource, &Errors);
+	if (prepass == D3D_OK) {
+		bool Compile = precompiled ? false : !CheckPreprocessResult(ShaderPreprocessedPath, ShaderSource);
+
+		if (strstr(Name, ".vso"))
+			strcpy(ShaderProfile, "vs_3_0");
+		else if (strstr(Name, ".pso"))
+			strcpy(ShaderProfile, "ps_3_0");
+
+		if (precompiled) Function = Shader ? Shader->GetBufferPointer() : NULL;
+		else if (!Compile){
+			std::ifstream FileBinary(ShaderCompiledPath, std::ios::in | std::ios::binary | std::ios::ate);
+			if (FileBinary.is_open()) {
+				std::streamoff Size = FileBinary.tellg();
+				if (Size > 0 && SUCCEEDED(D3DXCreateBuffer(Size, &Shader))) {
+					FileBinary.seekg(0, std::ios::beg);
+					Function = Shader->GetBufferPointer();
+					FileBinary.read((char*)Function, Size);
+					FileBinary.close();
+				}
+				else {
+					FileBinary.close();
+					Logger::Log("ERROR: Failed to create buffer for shader binary %s", ShaderCompiledPath);
+				}
+			}
+			else {
+				Logger::Log("ERROR: Shader binary %s not found.", ShaderCompiledPath);
+			}
+		}
+
+		if (!precompiled && (Compile || !Function)) {
+			// compile if option was enabled or compiled version not found
+			D3DXCompileShader(
+				(const char*)ShaderSource->GetBufferPointer(),
+				ShaderSource->GetBufferSize(),
+				NULL,
+				NULL,
+				"main",
+				ShaderProfile,
+				NULL,
+				&Shader,
+				&Errors,
+				&ConstantTable
+			);
+			if (Errors) Logger::Log((char*)Errors->GetBufferPointer());
+			if (Shader) {
+				Function = Shader->GetBufferPointer();
+				std::ofstream FileBinary(ShaderCompiledPath, std::ios::out | std::ios::binary);
+				FileBinary.write((const char*)Function, Shader->GetBufferSize());
+				FileBinary.flush();
+				FileBinary.close();
+
+				std::ofstream FilePreprocess(ShaderPreprocessedPath, std::ios::out | std::ios::binary);
+				const std::string Portable = PortableSource(ShaderSource);
+				FilePreprocess.write(Portable.data(), Portable.size());
+				FilePreprocess.flush();
+				FilePreprocess.close();
+
+				if (Template.Name == NULL)
+					Logger::Log("Shader compiled: %s", ShaderCompiledPath);
+				else
+					Logger::Log("Shader compiled: %s using template: %s", ShaderCompiledPath, ShaderSourcePath);
+			}
+		}
+
+		HRESULT get = D3DXGetShaderConstantTableEx((const DWORD*)Function, D3DXCONSTTABLE_LARGEADDRESSAWARE, &ConstantTable);
+
+		if (FAILED(get)) {
+			Logger::Log("Encountered an issue getting constant table for %s", Name);
+			ReportError(get);
+		}
+		else {
+			D3DXCONSTANTTABLE_DESC ConstantTableDesc;
+			get = ConstantTable->GetDesc(&ConstantTableDesc);
+			ReportError(get);
+
+			if (FAILED(get)) {
+				Logger::Log("Issues getting constants descriptions for %s", Name);
+			}
+			else if (Shader) {
+				HRESULT createResult = E_FAIL;
+				if (ShaderProfile[0] == 'v') {
+					ShaderProg = new ShaderRecordVertex(Name);
+					createResult = TheRenderManager->device->CreateVertexShader((const DWORD*)Function, &((ShaderRecordVertex*)ShaderProg)->ShaderHandle);
+				}
+				else {
+					ShaderProg = new ShaderRecordPixel(Name);
+					createResult = TheRenderManager->device->CreatePixelShader((const DWORD*)Function, &((ShaderRecordPixel*)ShaderProg)->ShaderHandle);
+				}
+				
+				if (SUCCEEDED(createResult)) {
+					ShaderProg->CreateCT(ShaderSource, ConstantTable);
+					if (ShaderProfile[0] == 'p' && Template.Name && !strcmp(Template.Name, "ObjectTemplate")) {
+						bool linear = false, predecode = false;
+						for (int d = 0; d < 44 && Template.Defines[d].Name; d++) {
+							if (!strcmp(Template.Defines[d].Name, "LINEAR_LIGHTING_ON")) linear = Template.Defines[d].Definition && !strcmp(Template.Defines[d].Definition, "1");
+							if (!strcmp(Template.Defines[d].Name, "LIN_PREDECODE_ON")) predecode = Template.Defines[d].Definition && !strcmp(Template.Defines[d].Definition, "1");
+						}
+						if (linear && predecode) LinearPreDecode::Register(((ShaderRecordPixel*)ShaderProg)->ShaderHandle);
+					}
+					Logger::Log("Shader loaded: %s", ShaderCompiledPath);
+				}
+				else {
+					unsigned slots = 0;
+					ID3DXBuffer* listing = NULL;
+					if (SUCCEEDED(D3DXDisassembleShader((const DWORD*)Function, FALSE, NULL, &listing)) && listing) {
+						const char* at = strstr((const char*)listing->GetBufferPointer(), "approximately ");
+						if (at) sscanf_s(at, "approximately %u", &slots);
+						listing->Release();
+					}
+					Logger::Log("ERROR: Failed to create DirectX shader for %s (%s): the device refused it (hr 0x%08X), %u instruction slots",
+						Name, ShaderCompiledPath, (unsigned)createResult, slots);
+					ReportError(createResult);
+					delete ShaderProg;
+					ShaderProg = nullptr;
+				}
+			}
+		}
+	}
+	else {
+		if (Errors) Logger::Log((char*)Errors->GetBufferPointer());
+	}
+
+	timer.LogTime("ShaderRecord::LoadShader");
+
+	if (ShaderSource) ShaderSource->Release();
+	if (Shader) Shader->Release();
+	if (Errors) Errors->Release();
+	return ShaderProg;
+}
+
+/**
+* Creates the constants table for the Shader.
+* @param ShaderSource
+* @param ConstantTable
+*/
+void ShaderRecord::CreateCT(ID3DXBuffer* ShaderSource, ID3DXConstantTable* ConstantTable) {
+
+	D3DXCONSTANTTABLE_DESC ConstantTableDesc;
+	D3DXCONSTANT_DESC ConstantDesc;
+	D3DXHANDLE Handle;
+	UINT ConstantCount = 1;
+	UInt32 FloatIndex = 0;
+	UInt32 TextureIndex = 0;
+
+	HRESULT get = ConstantTable->GetDesc(&ConstantTableDesc);
+	if (FAILED(get)) Logger::Log("CreateCT : failed to get constants desc");
+	ReportError(get);
+
+	//Logger::Log("CreateCT: Shader %s has %i constants", Name, ConstantTableDesc.Constants);
+	//Logger::Log("%s", (const char*)ShaderSource->GetBufferPointer());
+
+	bool sunDir18 = false, terrainSky = false;
+	for (UINT c = 0; c < ConstantTableDesc.Constants; c++) {
+		Handle = ConstantTable->GetConstant(NULL, c);
+		ConstantTable->GetConstantDesc(Handle, &ConstantDesc, &ConstantCount);
+		if (!strcmp(ConstantDesc.Name, "SunDir") && ConstantDesc.RegisterSet == D3DXRS_FLOAT4 && ConstantDesc.RegisterIndex == 18) sunDir18 = true;
+		if (!strcmp(ConstantDesc.Name, "TESR_TerrainSkyData")) terrainSky = true;
+		if (memcmp(ConstantDesc.Name, "TESR_", 5)) continue; // Only treat constants named with TESR prefix
+		if (ConstantDesc.RegisterSet == D3DXRS_FLOAT4) FloatShaderValuesCount += 1;
+		if (ConstantDesc.RegisterSet == D3DXRS_SAMPLER) TextureShaderValuesCount += 1;
+	}
+
+	IsLandLight = sunDir18 && terrainSky && Name && strstr(Name, ".pso");
+
+	auto timer = TimeLogger();
+	if (FloatShaderValuesCount) FloatShaderValues = new ShaderFloatValue[FloatShaderValuesCount];
+	if (TextureShaderValuesCount) TextureShaderValues = new ShaderTextureValue[TextureShaderValuesCount];
+
+	// Should be better but still crashes with NVHR -- TODO: Check how to fix it
+	//if (FloatShaderValuesCount) FloatShaderValues = (ShaderValue*)Pointers::Functions::FormMemoryAlloc(FloatShaderValuesCount * sizeof(ShaderValue));
+	//if (TextureShaderValuesCount) TextureShaderValues = (ShaderValue*)Pointers::Functions::FormMemoryAlloc(TextureShaderValuesCount * sizeof(ShaderValue));
+
+	timer.LogTime("ShaderRecord::createCT Malloc");
+
+	for (UINT c = 0; c < ConstantTableDesc.Constants; c++) {
+		Handle = ConstantTable->GetConstant(NULL, c);
+		ConstantTable->GetConstantDesc(Handle, &ConstantDesc, &ConstantCount);
+		if (memcmp(ConstantDesc.Name, "TESR_", 5)) continue; // Only treat constants named with TESR prefix
+
+		switch (ConstantDesc.RegisterSet) {
+		case D3DXRS_FLOAT4:
+			FloatShaderValues[FloatIndex].Name = ConstantDesc.Name;
+			FloatShaderValues[FloatIndex].Type = ConstantDesc.Type;
+			FloatShaderValues[FloatIndex].RegisterIndex = ConstantDesc.RegisterIndex;
+			FloatShaderValues[FloatIndex].RegisterCount = ConstantDesc.RegisterCount;
+			FloatIndex++;
+			break;
+		case D3DXRS_SAMPLER:
+			TextureShaderValues[TextureIndex].Name = ConstantDesc.Name;
+			TextureShaderValues[TextureIndex].Type = TextureRecord::GetTextureType(ConstantDesc.Type);
+			TextureShaderValues[TextureIndex].RegisterIndex = ConstantDesc.RegisterIndex;
+			TextureShaderValues[TextureIndex].RegisterCount = 1;
+			TextureShaderValues[TextureIndex].GetSamplerStateString(ShaderSource, ConstantDesc.RegisterIndex);
+			TextureShaderValues[TextureIndex].GetTextureRecord();
+
+			// mark this shader as needing to render depth/a buffer of the scene before the object can be rendered
+			if (!memcmp(ConstantDesc.Name, "TESR_DepthBuffer", 17)) HasDepthBuffer = true;
+			if (!memcmp(ConstantDesc.Name, "TESR_RenderedBuffer", 20)) HasRenderedBuffer = true;
+			if (!strcmp(ConstantDesc.Name, "TESR_TerrainBlendDepth")) HasTerrainBlendDepth = true;
+	
+			TextureIndex++;
+			break;
+		default:
+			Logger::Log("Found unsupported constant type in shader constant table: %s : %s", ConstantDesc.Name, ConstantDesc.RegisterSet);
+			break;
+		}
+	}
+
+	timer.LogTime("ShaderRecord::createCT Done");
+}
+
+
+// extract info about texture from the shader source code
+void ShaderTextureValue::GetSamplerStateString(ID3DXBuffer* ShaderSource, UINT32 Index) {
+	std::string Source = std::string((const char*)ShaderSource->GetBufferPointer());
+
+	size_t SamplerPos = Source.find(("register ( s" + std::to_string(Index) + " )"));
+	if (SamplerPos == std::string::npos) {
+		Logger::Log("[ERROR] %s  cannot be binded: sampler index not found", Name);
+		return;
+	}
+
+	size_t SamplerEnd = Source.find("\n", SamplerPos + 1);
+	std::string SamplerLine = Source.substr(SamplerPos, SamplerEnd - SamplerPos);
+
+	//Only these samplers are bindable to an arbitrary texture
+	size_t StartTexture = SamplerLine.find("<");
+	size_t EndTexture = SamplerLine.rfind(">");
+	if (StartTexture != std::string::npos && EndTexture != std::string::npos) {
+		std::string TextureString = SamplerLine.substr(StartTexture + 1, EndTexture - StartTexture - 1);
+
+		// find texture path
+		if (TextureString.find("ResourceName") != std::string::npos) {
+			size_t StartPath = TextureString.find("\"");
+			size_t EndPath = TextureString.rfind("\"");
+			std::string PathS;
+			PathS = TextureString.substr(StartPath + 1, EndPath - 1 - StartPath);
+			PathS.insert(0, "Data\\Textures\\");
+			TexturePath = PathS;
+		}
+	}
+
+	size_t StartStatePos = SamplerLine.find("{");
+	size_t EndStatePos = SamplerLine.rfind("}");
+	if (StartStatePos != std::string::npos && EndStatePos == std::string::npos) {
+		const size_t blockStart = SamplerPos + StartStatePos;
+		const size_t blockEnd = Source.find("}", blockStart + 1);
+		const size_t nextDeclaration = Source.find("register", blockStart + 1);
+		if (blockEnd != std::string::npos && (nextDeclaration == std::string::npos || blockEnd < nextDeclaration)) {
+			std::string block = Source.substr(blockStart + 1, blockEnd - blockStart - 1);
+			for (char& c : block) if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+			SamplerString = block;
+			return;
+		}
+	}
+	if (EndStatePos == std::string::npos || StartStatePos == std::string::npos) {
+		Logger::Log("[ERROR] during binding of %s : Samplerstate description not found", Name);
+		return;
+	}
+	SamplerString = SamplerLine.substr(StartStatePos + 1, EndStatePos - StartStatePos - 1);
+}
+
+
+/*
+* Gets a texture record with information from the Sampler and source
+*/
+void ShaderTextureValue::GetTextureRecord() {
+	auto timer = TimeLogger();
+
+	//Logger::Log("Loading texture %s (type:%i) (path: %s)", Name, Type, TexturePath);
+
+	if (!Type) {
+		Logger::Log("[ERROR] Sampler %s doesn't have a valid type", Name);
+		return;
+	}
+
+	Texture = new TextureRecord();
+
+	// preload file textures, game textures will get bind during constant table setting
+	if (TexturePath != "") Texture->Texture = TheTextureManager->GetFileTexture(TexturePath, Type);
+
+	// override default sampler states if the sampler string was found
+	if (!SamplerString.empty()) Texture->GetSamplerStates(trim(SamplerString));
+
+	timer.LogTime("ShaderTextureValue::GetTextureRecord");
+}
+
+
+/*
+* Associates a found shader constant name to a D3DXVECTOR4 pointer from the ConstantsTable.
+*/
+void ShaderFloatValue::GetValueFromConstantTable() {
+	std::string constantName = Name;
+	std::map<std::string, D3DXVECTOR4*>::iterator iter = TheShaderManager->ConstantsTable.find(constantName);
+
+	if (iter != TheShaderManager->ConstantsTable.end()) {
+		Value = TheShaderManager->ConstantsTable.at(Name);
+	}
+	else {
+		Logger::Log("Custom constant found: %s", Name);
+		D3DXVECTOR4 v; v.x = v.y = v.z = v.w = 0.0f;
+		TheShaderManager->CustomConst[Name] = v;
+		Value = &TheShaderManager->CustomConst[Name];
+	}
+}
+
+
+/*
+* Sets the Constant Table for the shader
+*/
+void ShaderRecord::SetCT() {
+
+	if (!UsedOnce) { UsedOnce = true; ShaderWarmUp::NoteFirstUse(Name); }
+
+	if (HasRenderedBuffer) TheRenderManager->device->StretchRect(TheRenderManager->currentRTGroup->RenderTargets[0]->data->Surface, NULL, TheTextureManager->RenderedSurface, NULL, D3DTEXF_NONE);
+	if (HasDepthBuffer) {
+		//Logger::Log("Resolving depth buffer for shader %s", Name);
+		TheRenderManager->ResolveDepthBuffer(TheTextureManager->DepthTexture);
+	}
+	if (HasTerrainBlendDepth && TheShaderManager->Shaders.Terrain) TheShaderManager->Shaders.Terrain->PrepareBlending();
+	if (LandLight::Pending) LandLight::Read();
+	if (IsLandLight) LandLight::Pending = true;
+
+	// reset samplers
+	if (ClearSamplers) {
+		for (int i = 0; i < 16; i++)
+			TheRenderManager->renderState->SetTexture(i, nullptr);
+	}
+	
+	// binds textures
+	ShaderTextureValue* Sampler;
+	for (UInt32 c = 0; c < TextureShaderValuesCount; c++) {
+		Sampler = &TextureShaderValues[c];
+		if (Sampler->Texture->Texture == nullptr) {
+			if (Sampler->Texture->TextureRef) Sampler->Texture->Texture = *Sampler->Texture->TextureRef;
+			else Sampler->Texture->BindTexture(Sampler->Name);
+
+			if (Sampler->Texture->Texture) Logger::Log("%s : Texture %s Successfully bound", Name, Sampler->Name);
+			//else Logger::Log("[ERROR] : Could not bind texture %s for shader %s", Sampler->Name, Name);
+		}
+
+		if (Sampler->Texture->Texture != nullptr) {
+			TheRenderManager->renderState->SetTexture(Sampler->RegisterIndex, Sampler->Texture->Texture);
+
+			for (int i = 1; i < SamplerStatesMax; i++) {
+				if (TheRenderManager->renderState->GetSamplerState(Sampler->RegisterIndex, (D3DSAMPLERSTATETYPE)i) != Sampler->Texture->SamplerStates[i])
+					TheRenderManager->SetSamplerState(Sampler->RegisterIndex, (D3DSAMPLERSTATETYPE)i, Sampler->Texture->SamplerStates[i]);
+			}
+		}
+		else {
+			static std::unordered_set<const void*> warned;
+			if (warned.insert(Sampler).second)
+				Logger::Log("%s : Texture %s was not bound (said once; it binds by itself if it appears later)", Name, Sampler->Name);
+		}
+	}
+
+	// update constants
+	ShaderFloatValue* Constant;
+	for (UInt32 c = 0; c < FloatShaderValuesCount; c++) {
+		Constant = &FloatShaderValues[c];
+
+		if (Constant->Value == nullptr) Constant->GetValueFromConstantTable();
+		if (Constant->Value == nullptr) {
+			Logger::Log("[Error] %s : Couldn't get value for Constant %s", Name, Constant->Name);
+			continue;
+		}
+
+		SetShaderConstantF(Constant->RegisterIndex, Constant->Value, Constant->RegisterCount); // TODO: for matrices, rows and columns are inverted because of the way this works.
+	}
+}
+
+
+/*
+* Hook - Function to replace shader handles during pass initialisation. 
+*/
+void NiD3DVertexShaderEx::SetupShader(IDirect3DVertexShader9* CurrentVertexHandle) {
+
+	if ((!Enabled || !TheSettingManager->SettingsMain.Main.RenderEffects) && ShaderHandleBackup) {
+		ShaderHandle = (IDirect3DVertexShader9*)ShaderHandleBackup;
+		return;
+	}
+
+	if ((MarkShadersVanilla == 1 || MarkShadersVanilla == 3) && MarkShadersVsTo > 0 && ShaderHandleBackup && Name && !memcmp(Name, "SLS", 3)) {
+		const int number = atoi(Name + 3);
+		if (number >= MarkShadersVsFrom && number <= MarkShadersVsTo) {
+			ShaderHandle = (IDirect3DVertexShader9*)ShaderHandleBackup;
+			return;
+		}
+	}
+
+	if (GetShaderRecord(ShaderRecordType::Exterior) && Player->GetWorldSpace()) {
+		ShaderHandle = GetShaderRecord(ShaderRecordType::Exterior)->ShaderHandle;
+		if (CurrentVertexHandle != ShaderHandle) GetShaderRecord(ShaderRecordType::Exterior)->SetCT();
+	}
+	else if (GetShaderRecord(ShaderRecordType::Interior) && !Player->GetWorldSpace()) {
+		ShaderHandle = GetShaderRecord(ShaderRecordType::Interior)->ShaderHandle;
+		if (CurrentVertexHandle != ShaderHandle) GetShaderRecord(ShaderRecordType::Interior)->SetCT();
+	}
+	else if (GetShaderRecord(ShaderRecordType::Default)) {
+		ShaderHandle = GetShaderRecord(ShaderRecordType::Default)->ShaderHandle;
+		if (CurrentVertexHandle != ShaderHandle) GetShaderRecord(ShaderRecordType::Default)->SetCT();
+	}
+	else if (ShaderHandleBackup) {
+		ShaderHandle = (IDirect3DVertexShader9*)ShaderHandleBackup;
+	}
+
+}
+
+void NiD3DVertexShaderEx::DisposeShader() {
+	for (UInt32 i = 0; i < 3; i++) {
+		if (ShaderProg[i]) {
+			delete ShaderProg[i];
+			ShaderProg[i] = NULL;
+		}
+	}
+}
+
+ShaderRecordVertex* NiD3DVertexShaderEx::GetShaderRecord(ShaderRecordType Type) {
+	return (ShaderRecordVertex*)NiD3DShaderProgram::GetShaderRecord(Type);
+}
+
+void __fastcall NiD3DVertexShaderEx::Free(NiD3DVertexShaderEx* shader) {
+	shader->DisposeShader();
+	ShaderCollection* Collection = TheShaderManager->GetShaderCollection(shader->Name);
+	if (Collection) {
+		std::vector<NiD3DVertexShaderEx*>* pList = &Collection->VertexShaderList;
+		pList->erase(std::remove(pList->begin(), pList->end(), shader), pList->end());
+	}
+	ThisCall(0xE89B70, shader);
+}
+
+
+/*
+* Hook - Function to replace shader handles during pass initialisation.
+*/
+void NiD3DPixelShaderEx::SetupShader(IDirect3DPixelShader9* CurrentPixelHandle) {
+
+	if (GpuTimer::Enabled && Name && !memcmp(Name, "GRASS", 5)) {
+		static unsigned binds = 0;
+		if (binds < 8 || (binds % 5000 == 0 && binds <= 50000)) {
+			IDirect3DDevice9* d = TheRenderManager->device;
+			DWORD s[13] = {};
+			const D3DRENDERSTATETYPE k[13] = { D3DRS_ALPHATESTENABLE, D3DRS_ALPHAREF, D3DRS_ALPHAFUNC, D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND,
+				D3DRS_DESTBLEND, D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_CULLMODE, D3DRS_COLORWRITEENABLE, D3DRS_ADAPTIVETESS_Y,
+				D3DRS_MULTISAMPLEANTIALIAS };
+			for (int i = 0; i < 13; i++) d->GetRenderState(k[i], &s[i]);
+			Logger::Log("GRASS PROBE bind %u %s: alphatest %u ref %u func %u | blend %u src %u dst %u | z %u zwrite %u zfunc %u | cull %u colorwrite 0x%X | atoc 0x%08X msaa %u",
+				binds, Name, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12]);
+		}
+		binds++;
+	}
+
+	if (!Enabled || !TheSettingManager->SettingsMain.Main.RenderEffects) {
+		ShaderHandle = (IDirect3DPixelShader9*)ShaderHandleBackup;
+		return;
+	}
+
+	if (MarkShadersTo > 0) {
+		static int logged = 0;
+		if (logged < 40) { logged++; Logger::Log("MarkShaders: pixel shader '%s' (range %d-%d)", Name ? Name : "(null)", MarkShadersFrom, MarkShadersTo); }
+	}
+	const bool isSLS = Name && !memcmp(Name, "SLS", 3), isPAR = Name && !memcmp(Name, "PAR", 3);
+	if (MarkShadersTo > 0 && Name && (MarkShadersFamily == 2 ? !isSLS && !isPAR : MarkShadersFamily == 1 ? isPAR : isSLS)) {
+		const int number = atoi(Name + 3);
+		if (MarkShadersFamily == 2 || (number >= MarkShadersFrom && number <= MarkShadersTo)) {
+			static IDirect3DPixelShader9* magenta = nullptr;
+			static bool tried = false;
+			if (!tried) {
+				tried = true;
+				static const char src[] = "float4 main() : COLOR0 { return float4(1, 0, 1, 1); }";
+				ID3DXBuffer* code = nullptr;
+				if (SUCCEEDED(D3DXCompileShader(src, sizeof(src) - 1, NULL, NULL, "main", "ps_2_0", 0, &code, NULL, NULL)) && code) {
+					TheRenderManager->device->CreatePixelShader((const DWORD*)code->GetBufferPointer(), &magenta);
+					code->Release();
+				}
+				Logger::Log("MarkShaders: magenta shader %s", magenta ? "ready" : "FAILED");
+			}
+			if (MarkShadersVanilla == 1) {
+				ShaderHandle = (IDirect3DPixelShader9*)ShaderHandleBackup;
+				return;
+			}
+			if (magenta && MarkShadersVanilla != 3) {
+				ShaderHandle = magenta;
+				return;
+			}
+		}
+	}
+
+	if (GetShaderRecord(ShaderRecordType::Exterior) && Player->GetWorldSpace()) {
+		ShaderHandle = GetShaderRecord(ShaderRecordType::Exterior)->ShaderHandle;
+		if (CurrentPixelHandle != ShaderHandle) GetShaderRecord(ShaderRecordType::Exterior)->SetCT();
+	}
+	else if (GetShaderRecord(ShaderRecordType::Interior) && !Player->GetWorldSpace()) {
+		ShaderHandle = GetShaderRecord(ShaderRecordType::Interior)->ShaderHandle;
+		if (CurrentPixelHandle != ShaderHandle) GetShaderRecord(ShaderRecordType::Interior)->SetCT();
+	}
+	else if (GetShaderRecord(ShaderRecordType::Default)) {
+		ShaderHandle = GetShaderRecord(ShaderRecordType::Default)->ShaderHandle;
+		if (CurrentPixelHandle != ShaderHandle) GetShaderRecord(ShaderRecordType::Default)->SetCT();
+	}
+	else {
+		ShaderHandle = (IDirect3DPixelShader9*)ShaderHandleBackup;
+	}
+}
+
+
+void NiD3DPixelShaderEx::DisposeShader() {
+	for (UInt32 i = 0; i < 3; i++) {
+		if (ShaderProg[i]) {
+			delete ShaderProg[i];
+			ShaderProg[i] = NULL;
+		}
+	}
+}
+
+ShaderRecordPixel* NiD3DPixelShaderEx::GetShaderRecord(ShaderRecordType Type) {
+	return (ShaderRecordPixel*)NiD3DShaderProgram::GetShaderRecord(Type);
+}
+
+void __fastcall NiD3DPixelShaderEx::Free(NiD3DPixelShaderEx* shader) {
+	shader->DisposeShader();
+	ShaderCollection* Collection = TheShaderManager->GetShaderCollection(shader->Name);
+	if (Collection) {
+		std::vector<NiD3DPixelShaderEx*>* pList = &Collection->PixelShaderList;
+		pList->erase(std::remove(pList->begin(), pList->end(), shader), pList->end());
+	}
+	ThisCall(0xE89970, shader);
+}
+
+ShaderRecordVertex::ShaderRecordVertex(const char* shaderName) {
+
+	Name = shaderName;
+	ShaderHandle = NULL;
+	ClearSamplers = false;
+
+}
+
+ShaderRecordVertex::~ShaderRecordVertex() {
+
+	if (ShaderHandle) ShaderHandle->Release();
+
+}
+
+ShaderRecordPixel::ShaderRecordPixel(const char* shaderName) {
+	Name = shaderName;
+	ShaderHandle = NULL;
+	ClearSamplers = true;
+
+}
+
+ShaderRecordPixel::~ShaderRecordPixel() {
+
+	LinearPreDecode::Unregister(ShaderHandle);
+	if (ShaderHandle) ShaderHandle->Release();
+
+}
+
+
+void ShaderRecordVertex::SetShaderConstantF(UInt32 RegisterIndex, D3DXVECTOR4* Value, UInt32 RegisterCount) {
+
+	TheRenderManager->device->SetVertexShaderConstantF(RegisterIndex, (const float*)Value, RegisterCount);
+
+}
+
+void ShaderRecordPixel::SetShaderConstantF(UInt32 RegisterIndex, D3DXVECTOR4* Value, UInt32 RegisterCount) {
+
+	TheRenderManager->device->SetPixelShaderConstantF(RegisterIndex, (const float*)Value, RegisterCount);
+
+}
